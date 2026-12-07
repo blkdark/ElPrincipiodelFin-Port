@@ -1,0 +1,16 @@
+# Original DOS game & DOSBox binaries
+El Principio del Fin - DOSBox/
+
+# Build artifacts & signed APKs (distributed via GitHub Releases)
+android-app/build/
+*.apk
+*.apk.idsig
+*.idsig
+*.keystore
+*.jks
+
+# Python & OS files
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db

@@ -5,7 +5,7 @@ import zlib
 import zipfile
 import subprocess
 
-ROOT_DIR = r"D:\GitProjects\ElPrincipioPort"
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ICO_PATH = os.path.join(ROOT_DIR, "El Principio del Fin - DOSBox", "Principio.ico")
 WEB_DIR = os.path.join(ROOT_DIR, "web")
 ANDROID_DIR = os.path.join(ROOT_DIR, "android-app", "app", "src", "main")

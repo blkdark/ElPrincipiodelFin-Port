@@ -9,6 +9,7 @@
 
   // UI Elements for Touch / Mobile ergonomics
   const statusTextEl = document.getElementById("touch-status-text");
+  const btnMusic = document.getElementById("btn-music");
   const btnRecAction = document.getElementById("btn-rec-action");
   const btnSkip = document.getElementById("btn-skip");
   const sportsControlsEl = document.getElementById("sports-controls");
@@ -57,36 +58,91 @@
   ];
 
   // =========================================================================
-  // SOUND ENGINE (WebAudio PC Speaker QuickBASIC PLAY Synthesizer)
+  // SOUND ENGINE (WebAudio PC Speaker + AdLib/Chiptune Background Music)
   // =========================================================================
   let audioCtx = null;
   let soundEnabled = true;
+  let bgmEnabled = true;
+  try {
+    bgmEnabled = localStorage.getItem("epdf_music_enabled") !== "false";
+  } catch (e) {}
   let currentSoundAbort = null;
+  let bgmMasterGain = null;
+  let bgmFilter = null;
+  let bgmDelayWet = null;
+  let bgmNoiseBuffer = null;
+  let bgmDuckCount = 0;
 
   function ensureAudio() {
     if (!audioCtx) {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (AC) audioCtx = new AC();
     }
+    if (audioCtx && !bgmMasterGain) {
+      bgmFilter = audioCtx.createBiquadFilter();
+      bgmFilter.type = "lowpass";
+      bgmFilter.frequency.value = 2700;
+      bgmFilter.Q.value = 0.6;
+
+      bgmMasterGain = audioCtx.createGain();
+      bgmMasterGain.gain.value = 0.0001;
+
+      // Subtle modern delay/reverb ambience bus
+      const delay = audioCtx.createDelay(1.0);
+      delay.delayTime.value = 0.24;
+      const delayFilter = audioCtx.createBiquadFilter();
+      delayFilter.type = "lowpass";
+      delayFilter.frequency.value = 1500;
+      const delayFeedback = audioCtx.createGain();
+      delayFeedback.gain.value = 0.24;
+      bgmDelayWet = audioCtx.createGain();
+      bgmDelayWet.gain.value = 0.22;
+
+      bgmFilter.connect(bgmMasterGain);
+      bgmFilter.connect(delay);
+      delay.connect(delayFilter);
+      delayFilter.connect(delayFeedback);
+      delayFeedback.connect(delay);
+      delayFilter.connect(bgmDelayWet);
+      bgmDelayWet.connect(bgmMasterGain);
+
+      bgmMasterGain.connect(audioCtx.destination);
+    }
     if (audioCtx && audioCtx.state === "suspended") {
-      audioCtx.resume();
+      audioCtx.resume().then(() => updateBgmState()).catch(() => {});
+    } else {
+      updateBgmState();
     }
   }
 
-  function playTone(freq, durationMs, vol = 0.18) {
+  function updateBgmGainTarget() {
+    if (!audioCtx || !bgmMasterGain) return;
+    const now = audioCtx.currentTime;
+    const active = soundEnabled && bgmEnabled && !document.hidden;
+    const target = !active ? 0.0001 : bgmDuckCount > 0 ? 0.015 : 0.085;
+    bgmMasterGain.gain.cancelScheduledValues(now);
+    bgmMasterGain.gain.setTargetAtTime(target, now, 0.07);
+  }
+
+  function playTone(freq, durationMs, vol = 0.11) {
     if (!soundEnabled) return Promise.resolve();
     ensureAudio();
     if (!audioCtx) return new Promise((r) => setTimeout(r, durationMs));
     return new Promise((resolve) => {
       const osc = audioCtx.createOscillator();
+      const filter = audioCtx.createBiquadFilter();
       const gain = audioCtx.createGain();
-      osc.type = "square";
+      osc.type = "triangle";
       osc.frequency.value = freq;
+      filter.type = "lowpass";
+      filter.frequency.value = 2600;
       const now = audioCtx.currentTime;
       const durSec = Math.max(0.02, durationMs / 1000);
-      gain.gain.setValueAtTime(vol, now);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(vol, now + 0.008);
       gain.gain.exponentialRampToValueAtTime(0.001, now + durSec);
-      osc.connect(gain);
+      osc.connect(filter);
+      filter.connect(gain);
       gain.connect(audioCtx.destination);
       osc.start(now);
       osc.stop(now + durSec);
@@ -96,7 +152,7 @@
 
   function playUiBeep(freq = 880, ms = 35) {
     if (!soundEnabled) return;
-    playTone(freq, ms, 0.09);
+    playTone(freq, ms, 0.055);
   }
 
   // Parse QuickBASIC PLAY strings (O0..O6, T32..255, L1..64, A..G[#+-], P1..64)
@@ -107,36 +163,43 @@
     if (currentSoundAbort) currentSoundAbort.aborted = true;
     currentSoundAbort = abortToken;
 
-    let octave = 3;
-    let tempo = 120;
-    let length = 4;
-    const semitoneMap = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+    bgmDuckCount++;
+    updateBgmGainTarget();
+    try {
+      let octave = 3;
+      let tempo = 120;
+      let length = 4;
+      const semitoneMap = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
 
-    const tokens = mmlString.toUpperCase().match(/O\d+|T\d+|L\d+|P\d+|[A-G][#+\-]?/g) || [];
-    for (const tok of tokens) {
-      if (abortToken.aborted) break;
-      if (tok.startsWith("O")) {
-        octave = parseInt(tok.slice(1), 10);
-      } else if (tok.startsWith("T")) {
-        tempo = Math.max(32, parseInt(tok.slice(1), 10));
-      } else if (tok.startsWith("L")) {
-        length = Math.max(1, parseInt(tok.slice(1), 10));
-      } else if (tok.startsWith("P")) {
-        const pLen = parseInt(tok.slice(1), 10) || length;
-        const dur = (240000 / tempo) / pLen;
-        await new Promise((r) => setTimeout(r, Math.min(dur, 400)));
-      } else {
-        const noteChar = tok[0];
-        let semi = semitoneMap[noteChar];
-        if (tok.length > 1) {
-          if (tok[1] === "#" || tok[1] === "+") semi += 1;
-          else if (tok[1] === "-") semi -= 1;
+      const tokens = mmlString.toUpperCase().match(/O\d+|T\d+|L\d+|P\d+|[A-G][#+\-]?/g) || [];
+      for (const tok of tokens) {
+        if (abortToken.aborted) break;
+        if (tok.startsWith("O")) {
+          octave = parseInt(tok.slice(1), 10);
+        } else if (tok.startsWith("T")) {
+          tempo = Math.max(32, parseInt(tok.slice(1), 10));
+        } else if (tok.startsWith("L")) {
+          length = Math.max(1, parseInt(tok.slice(1), 10));
+        } else if (tok.startsWith("P")) {
+          const pLen = parseInt(tok.slice(1), 10) || length;
+          const dur = (240000 / tempo) / pLen;
+          await new Promise((r) => setTimeout(r, Math.min(dur, 400)));
+        } else {
+          const noteChar = tok[0];
+          let semi = semitoneMap[noteChar];
+          if (tok.length > 1) {
+            if (tok[1] === "#" || tok[1] === "+") semi += 1;
+            else if (tok[1] === "-") semi -= 1;
+          }
+          const midi = (octave + 1) * 12 + semi;
+          const freq = 440 * Math.pow(2, (midi - 69) / 12);
+          const dur = Math.min((240000 / tempo) / length, 450);
+          await playTone(freq, dur * 0.9);
         }
-        const midi = (octave + 1) * 12 + semi;
-        const freq = 440 * Math.pow(2, (midi - 69) / 12);
-        const dur = Math.min((240000 / tempo) / length, 450);
-        await playTone(freq, dur * 0.9);
       }
+    } finally {
+      bgmDuckCount = Math.max(0, bgmDuckCount - 1);
+      updateBgmGainTarget();
     }
   }
 
@@ -145,6 +208,525 @@
     if (ASSETS.snds[key]) {
       playMML(ASSETS.snds[key], true);
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Playful, Ironic & Comedic Synth Background Music Sequencer
+  // -------------------------------------------------------------------------
+  const NOTE_SEMI = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+  function noteToFreq(note) {
+    const m = /^([A-G])([#b]?)(-?\d)$/.exec(note);
+    if (!m) return 0;
+    let semi = NOTE_SEMI[m[1]];
+    if (m[2] === "#") semi += 1;
+    else if (m[2] === "b") semi -= 1;
+    const oct = parseInt(m[3], 10);
+    const midi = (oct + 1) * 12 + semi;
+    return 440 * Math.pow(2, (midi - 69) / 12);
+  }
+
+  function buildStabEvents(chords, stepsPerBar, offsets) {
+    const ev = [];
+    for (let c = 0; c < chords.length; c++) {
+      const base = c * stepsPerBar;
+      for (const [off, dur] of offsets) {
+        for (const n of chords[c]) {
+          ev.push([base + off, n, dur]);
+        }
+      }
+    }
+    return ev;
+  }
+
+  const BGM_TRACKS = {
+    // Mock-dramatic, ironic & cheeky cartoon alley tango (Dm - A7 - Bb7 - A7)
+    INTRO: {
+      stepSec: 0.135,
+      length: 64,
+      voices: [
+        {
+          inst: "pizz",
+          vol: 0.25,
+          events: [
+            // Bar 1: Dm sneaky tango bass
+            [0, "D2", 2], [3, "A2", 1], [6, "D3", 1], [8, "D2", 2], [10, "F2", 2], [12, "G2", 2], [14, "G#2", 2],
+            // Bar 2: A7 cheeky bounce
+            [16, "A2", 2], [19, "E2", 1], [22, "A2", 1], [24, "A2", 2], [26, "G2", 2], [28, "F2", 2], [30, "E2", 2],
+            // Bar 3: Dm -> Bb7
+            [32, "D2", 2], [35, "A2", 1], [38, "D3", 1], [40, "Bb2", 2], [43, "F2", 1], [46, "Bb2", 1],
+            // Bar 4: A7 comic turnaround
+            [48, "A2", 2], [50, "E2", 2], [52, "A2", 2], [54, "G2", 2], [56, "F2", 2], [58, "E2", 2], [60, "C#2", 2], [62, "A1", 2],
+          ],
+        },
+        {
+          inst: "epiano",
+          vol: 0.065,
+          events: buildStabEvents(
+            [
+              ["F3", "A3", "D4"],
+              ["G3", "C#4", "E4"],
+              ["F3", "Ab3", "D4"],
+              ["G3", "C#4", "E4"],
+            ],
+            16,
+            [[4, 1.2], [10, 1.2], [14, 1.2]]
+          ),
+        },
+        {
+          inst: "comicbrass",
+          vol: 0.14,
+          events: [
+            // Exaggerated comedic sigh + chromatic wiggle
+            [0, "A4", 2], [2, "Bb4", 1], [3, "A4", 1], [4, "G#4", 1], [5, "A4", 3], [8, "F4", 2], [10, "D4", 2],
+            [16, "E4", 2], [18, "F4", 1], [19, "G4", 1], [20, "A4", 2], [22, "G4", 2], [24, "E4", 3],
+            // Theatrical jump + goofy ending
+            [32, "D5", 2], [34, "C5", 1], [35, "Bb4", 1], [36, "A4", 2], [40, "Ab4", 2], [42, "G4", 1], [43, "F4", 1], [44, "D4", 2],
+            [48, "E4", 2], [52, "A4", 1], [54, "G#4", 1], [56, "A4", 1], [58, "E4", 1], [60, "C#4", 2],
+          ],
+        },
+      ],
+      drums: (step) => {
+        const s = step % 16;
+        if (s === 0 || s === 6 || s === 12) return "kick";
+        if (s === 4 || s === 10) return "rim";
+        if (s % 2 === 1) return "hat";
+        return null;
+      },
+    },
+
+    // Mischievous, bouncy comedy-adventure theme (3º de B.U.P. hijinks, 8 bars / 128 steps)
+    GAME: {
+      stepSec: 0.125,
+      length: 128,
+      voices: [
+        {
+          inst: "pizz",
+          vol: 0.25,
+          events: [
+            // Bar 1: C6 playful walking bass
+            [0, "C2", 2], [2, "E2", 2], [4, "G2", 2], [6, "A2", 2], [8, "Bb2", 2], [10, "A2", 2], [12, "G2", 2], [14, "E2", 2],
+            // Bar 2: F7 -> F#dim7 -> C
+            [16, "F2", 2], [18, "A2", 2], [20, "C3", 2], [22, "Eb3", 2], [24, "D3", 2], [26, "C3", 2], [28, "A2", 2], [30, "F2", 2],
+            // Bar 3: C -> A7 cheeky walk
+            [32, "C2", 2], [34, "E2", 2], [36, "G2", 2], [38, "G#2", 2], [40, "A2", 2], [42, "E2", 2], [44, "G2", 2], [46, "A2", 2],
+            // Bar 4: D7 -> G7 bouncy turnaround
+            [48, "D2", 2], [50, "F#2", 2], [52, "A2", 2], [54, "C3", 2], [56, "G2", 2], [58, "B2", 2], [60, "D3", 2], [62, "G2", 2],
+            // Bar 5: C6 again with bounce
+            [64, "C2", 2], [66, "E2", 2], [68, "G2", 2], [70, "A2", 2], [72, "Bb2", 2], [74, "A2", 2], [76, "G2", 2], [78, "E2", 2],
+            // Bar 6: F -> Fm comic dramatic dip!
+            [80, "F2", 2], [82, "A2", 2], [84, "C3", 2], [86, "A2", 2], [88, "F2", 2], [90, "Ab2", 2], [92, "C3", 2], [94, "Ab2", 2],
+            // Bar 7: C/G -> A7
+            [96, "G2", 2], [98, "C3", 2], [100, "E3", 2], [102, "G2", 2], [104, "A2", 2], [106, "C#3", 2], [108, "E3", 2], [110, "A2", 2],
+            // Bar 8: D7 -> G7 cheeky stop-and-go
+            [112, "D2", 2], [114, "A2", 2], [116, "G2", 2], [118, "F2", 2], [120, "E2", 2], [122, "D2", 2], [124, "G2", 3],
+          ],
+        },
+        {
+          inst: "epiano",
+          vol: 0.065,
+          events: buildStabEvents(
+            [
+              ["E3", "G3", "A3"],
+              ["Eb3", "A3", "C4"],
+              ["E3", "G3", "Bb3"],
+              ["F#3", "C4", "D4"],
+              ["E3", "G3", "A3"],
+              ["F3", "Ab3", "C4"],
+              ["E3", "G3", "C4"],
+              ["F3", "B3", "D4"],
+            ],
+            16,
+            [[2, 1.1], [6, 1.1], [10, 1.1], [14, 1.1]]
+          ),
+        },
+        {
+          inst: "marimba",
+          vol: 0.17,
+          events: [
+            // Bar 1: cheeky tiptoe motif
+            [0, "G4", 1], [1, "G#4", 1], [2, "A4", 2], [4, "E5", 2], [6, "C5", 2], [8, "D5", 1], [9, "D#5", 1], [10, "E5", 2], [12, "C5", 2],
+            // Bar 2: quirky syncopated answer
+            [16, "A4", 2], [18, "C5", 2], [20, "Eb5", 2], [22, "C5", 2], [24, "A4", 2], [28, "G4", 2],
+            // Bar 3: playful skip
+            [32, "E5", 1], [33, "F5", 1], [34, "E5", 2], [36, "C5", 2], [38, "A4", 2], [40, "G4", 2], [42, "C#5", 2], [44, "E5", 2],
+            // Bar 4: comedy "boing" phrase
+            [48, "D5", 2], [50, "C5", 2], [52, "A4", 2], [54, "F#4", 2], [56, "G4", 3],
+            // Bar 5: variation
+            [64, "G4", 1], [65, "G#4", 1], [66, "A4", 2], [68, "E5", 2], [70, "G5", 2], [72, "E5", 2], [74, "D5", 2], [76, "C5", 2],
+            // Bar 6: mock-melodrama F -> Fm
+            [80, "A4", 2], [82, "C5", 2], [84, "F5", 3], [88, "Ab5", 2], [90, "F5", 2], [92, "C5", 2],
+            // Bar 7-8: cheeky call & comical turnaround
+            [96, "E5", 2], [98, "G5", 2], [100, "E5", 2], [102, "C5", 2], [104, "C#5", 2], [106, "E5", 2], [108, "G5", 2],
+            [112, "F#5", 1], [113, "F5", 1], [114, "E5", 1], [115, "Eb5", 1], [116, "D5", 2], [120, "B4", 2], [124, "G4", 2],
+          ],
+        },
+        {
+          inst: "comicbrass",
+          vol: 0.11,
+          events: [
+            // Cheeky comedic punctuation stabs between marimba phrases
+            [14, "G5", 1.5],
+            [30, "F5", 1.5],
+            [58, "B4", 1.5], [60, "D5", 1.5], [62, "G5", 1.5],
+            [94, "Eb5", 1.5],
+            [122, "D5", 1.5], [124, "G5", 2],
+          ],
+        },
+      ],
+      drums: (step) => {
+        const s = step % 16;
+        if (s === 0 || s === 8) return "kick";
+        if (s === 4 || s === 12) return "rim";
+        if (s === 2 || s === 6 || s === 10 || s === 14) return "hat";
+        return null;
+      },
+    },
+
+    // Zany, frantic & funny PE-class cartoon montage (G - D7 - Em - C - D7)
+    SPORTS: {
+      stepSec: 0.105,
+      length: 64,
+      voices: [
+        {
+          inst: "pizz",
+          vol: 0.26,
+          events: [
+            [0, "G2", 2], [2, "B2", 2], [4, "D3", 2], [6, "B2", 2], [8, "G2", 2], [10, "B2", 2], [12, "D3", 2], [14, "G3", 2],
+            [16, "D2", 2], [18, "F#2", 2], [20, "A2", 2], [22, "C3", 2], [24, "D2", 2], [26, "F#2", 2], [28, "A2", 2], [30, "D3", 2],
+            [32, "E2", 2], [34, "G2", 2], [36, "B2", 2], [38, "D3", 2], [40, "C2", 2], [42, "E2", 2], [44, "G2", 2], [46, "B2", 2],
+            [48, "A2", 2], [50, "C3", 2], [52, "D2", 2], [54, "F#2", 2], [56, "G2", 2], [58, "D2", 2], [60, "G2", 3],
+          ],
+        },
+        {
+          inst: "marimba",
+          vol: 0.17,
+          events: [
+            [0, "G4", 1], [1, "A4", 1], [2, "B4", 1], [3, "C5", 1], [4, "D5", 2], [6, "B4", 2], [8, "G5", 2], [10, "E5", 2], [12, "D5", 2],
+            [16, "C5", 2], [18, "A4", 2], [20, "F#4", 2], [22, "A4", 2], [24, "D5", 2], [26, "C5", 2], [28, "A4", 2],
+            [32, "B4", 1], [33, "C5", 1], [34, "D5", 1], [35, "E5", 1], [36, "G5", 2], [38, "E5", 2], [40, "C5", 2], [42, "G5", 2], [44, "E5", 2],
+            [48, "D5", 2], [50, "C5", 2], [52, "B4", 2], [54, "A4", 2], [56, "G4", 2], [60, "G5", 2],
+          ],
+        },
+        {
+          inst: "comicbrass",
+          vol: 0.13,
+          events: [
+            [14, "D5", 1.5],
+            [30, "F#5", 1.5],
+            [46, "E5", 1.5],
+            [58, "D5", 1.5], [60, "G5", 2],
+          ],
+        },
+      ],
+      drums: (step) => {
+        const s = step % 16;
+        if (s === 0 || s === 4 || s === 8 || s === 12) return "kick";
+        if (s === 4 || s === 12) return "snare";
+        if (s % 2 === 1) return "hat";
+        return null;
+      },
+    },
+
+    // Joyful, cheeky "we actually passed!" ending parade (C - F - G7 - C)
+    FIN: {
+      stepSec: 0.12,
+      length: 64,
+      voices: [
+        {
+          inst: "pizz",
+          vol: 0.25,
+          events: [
+            [0, "C2", 2], [2, "G2", 2], [4, "C3", 2], [6, "G2", 2], [8, "C2", 2], [10, "E2", 2], [12, "G2", 2], [14, "B2", 2],
+            [16, "F2", 2], [18, "C3", 2], [20, "F2", 2], [22, "A2", 2], [24, "G2", 2], [26, "D3", 2], [28, "G2", 2], [30, "B2", 2],
+            [32, "C2", 2], [34, "E2", 2], [36, "G2", 2], [38, "A2", 2], [40, "F2", 2], [42, "A2", 2], [44, "G2", 2], [46, "B2", 2],
+            [48, "C2", 2], [50, "G2", 2], [52, "E2", 2], [54, "G2", 2], [56, "C2", 4],
+          ],
+        },
+        {
+          inst: "marimba",
+          vol: 0.17,
+          events: [
+            [0, "C5", 2], [2, "E5", 2], [4, "G5", 2], [6, "E5", 2], [8, "C5", 2], [10, "D5", 2], [12, "E5", 2], [14, "G5", 2],
+            [16, "A5", 2], [18, "F5", 2], [20, "C5", 2], [22, "A4", 2], [24, "B4", 2], [26, "D5", 2], [28, "G5", 2],
+            [32, "E5", 2], [34, "G5", 2], [36, "C6", 2], [38, "A5", 2], [40, "F5", 2], [42, "A5", 2], [44, "G5", 2], [46, "D5", 2],
+            [48, "E5", 2], [50, "C5", 2], [52, "D5", 2], [54, "G5", 2], [56, "C6", 4],
+          ],
+        },
+        {
+          inst: "comicbrass",
+          vol: 0.13,
+          events: [
+            [0, "C5", 2], [4, "G5", 2], [12, "E5", 2],
+            [28, "G5", 2], [30, "F5", 1.5],
+            [48, "C5", 2], [54, "G5", 2], [56, "C6", 3], [60, "G5", 1], [62, "C6", 2],
+          ],
+        },
+      ],
+      drums: (step) => {
+        const s = step % 16;
+        if (s === 0 || s === 8) return "kick";
+        if (s === 4 || s === 12) return "rim";
+        if (s % 2 === 1) return "hat";
+        return null;
+      },
+    },
+  };
+
+  let currentBgmTrackName = null;
+  let bgmTimerId = null;
+  let bgmStep = 0;
+  let bgmNextTime = 0;
+
+  function ensureNoiseBuffer() {
+    if (!audioCtx || bgmNoiseBuffer) return;
+    const sr = audioCtx.sampleRate;
+    const buf = audioCtx.createBuffer(1, Math.floor(sr * 0.12), sr);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < data.length; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+    bgmNoiseBuffer = buf;
+  }
+
+  function scheduleBgmNote(inst, freq, time, durSec, vol) {
+    if (!audioCtx || !bgmFilter || freq <= 0) return;
+
+    if (inst === "pizz") {
+      // Snappy comedic plucked pizzicato bass/strings
+      const sub = audioCtx.createOscillator();
+      const top = audioCtx.createOscillator();
+      const filt = audioCtx.createBiquadFilter();
+      const gain = audioCtx.createGain();
+      sub.type = "triangle";
+      sub.frequency.setValueAtTime(freq, time);
+      top.type = "sawtooth";
+      top.frequency.setValueAtTime(freq, time);
+
+      filt.type = "lowpass";
+      filt.Q.value = 1.4;
+      filt.frequency.setValueAtTime(Math.min(2400, freq * 6.5), time);
+      filt.frequency.exponentialRampToValueAtTime(Math.max(180, freq * 1.5), time + Math.min(0.14, durSec));
+
+      const topGain = audioCtx.createGain();
+      topGain.gain.value = 0.25;
+
+      gain.gain.setValueAtTime(0.0001, time);
+      gain.gain.linearRampToValueAtTime(vol, time + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, time + Math.max(0.09, durSec + 0.03));
+
+      sub.connect(gain);
+      top.connect(topGain);
+      topGain.connect(filt);
+      filt.connect(gain);
+      gain.connect(bgmFilter);
+      sub.start(time);
+      top.start(time);
+      sub.stop(time + durSec + 0.05);
+      top.stop(time + durSec + 0.05);
+    } else if (inst === "comicbrass") {
+      // Cheeky muted cartoon brass / wah stab
+      const osc1 = audioCtx.createOscillator();
+      const osc2 = audioCtx.createOscillator();
+      const filt = audioCtx.createBiquadFilter();
+      const gain = audioCtx.createGain();
+      osc1.type = "sawtooth";
+      osc2.type = "sawtooth";
+      // Subtle comedic scoop into pitch
+      osc1.frequency.setValueAtTime(freq * 0.96, time);
+      osc1.frequency.exponentialRampToValueAtTime(freq, time + 0.035);
+      osc2.frequency.setValueAtTime(freq * 0.96, time);
+      osc2.frequency.exponentialRampToValueAtTime(freq, time + 0.035);
+      osc2.detune.setValueAtTime(7, time);
+
+      filt.type = "bandpass";
+      filt.Q.value = 1.8;
+      filt.frequency.setValueAtTime(Math.max(400, freq * 1.4), time);
+      filt.frequency.exponentialRampToValueAtTime(Math.min(3400, freq * 3.4), time + 0.05);
+      filt.frequency.exponentialRampToValueAtTime(Math.max(420, freq * 1.6), time + Math.max(0.08, durSec));
+
+      gain.gain.setValueAtTime(0.0001, time);
+      gain.gain.linearRampToValueAtTime(vol, time + 0.014);
+      gain.gain.setValueAtTime(vol * 0.8, Math.max(time + 0.02, time + durSec - 0.03));
+      gain.gain.exponentialRampToValueAtTime(0.0001, time + durSec + 0.03);
+
+      osc1.connect(filt);
+      osc2.connect(filt);
+      filt.connect(gain);
+      gain.connect(bgmFilter);
+      osc1.start(time);
+      osc2.start(time);
+      osc1.stop(time + durSec + 0.05);
+      osc2.stop(time + durSec + 0.05);
+    } else if (inst === "marimba") {
+      // Crisp, wooden, cheerful cartoon xylophone/marimba
+      const body = audioCtx.createOscillator();
+      const knock = audioCtx.createOscillator();
+      const knockGain = audioCtx.createGain();
+      const gain = audioCtx.createGain();
+      body.type = "sine";
+      body.frequency.setValueAtTime(freq, time);
+      knock.type = "triangle";
+      knock.frequency.setValueAtTime(freq * 3.98, time);
+
+      knockGain.gain.setValueAtTime(0.22, time);
+      knockGain.gain.exponentialRampToValueAtTime(0.001, time + 0.035);
+
+      gain.gain.setValueAtTime(0.0001, time);
+      gain.gain.linearRampToValueAtTime(vol, time + 0.006);
+      gain.gain.exponentialRampToValueAtTime(0.0001, time + Math.max(0.11, durSec + 0.06));
+
+      body.connect(gain);
+      knock.connect(knockGain);
+      knockGain.connect(gain);
+      gain.connect(bgmFilter);
+      body.start(time);
+      knock.start(time);
+      body.stop(time + durSec + 0.08);
+      knock.stop(time + 0.05);
+    } else {
+      // "epiano" staccato chord chop
+      const osc1 = audioCtx.createOscillator();
+      const osc2 = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc1.type = "triangle";
+      osc2.type = "sine";
+      osc1.frequency.setValueAtTime(freq, time);
+      osc2.frequency.setValueAtTime(freq, time);
+      osc2.detune.setValueAtTime(5, time);
+
+      gain.gain.setValueAtTime(0.0001, time);
+      gain.gain.linearRampToValueAtTime(vol, time + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, time + Math.max(0.08, durSec));
+
+      osc1.connect(gain);
+      osc2.connect(gain);
+      gain.connect(bgmFilter);
+      osc1.start(time);
+      osc2.start(time);
+      osc1.stop(time + durSec + 0.03);
+      osc2.stop(time + durSec + 0.03);
+    }
+  }
+
+  function scheduleBgmDrum(kind, time) {
+    if (!audioCtx || !bgmFilter) return;
+    if (kind === "kick") {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(110, time);
+      osc.frequency.exponentialRampToValueAtTime(40, time + 0.11);
+      gain.gain.setValueAtTime(0.18, time);
+      gain.gain.exponentialRampToValueAtTime(0.0001, time + 0.14);
+      osc.connect(gain);
+      gain.connect(bgmFilter);
+      osc.start(time);
+      osc.stop(time + 0.15);
+    } else if (kind === "rim") {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(420, time);
+      osc.frequency.exponentialRampToValueAtTime(190, time + 0.035);
+      gain.gain.setValueAtTime(0.065, time);
+      gain.gain.exponentialRampToValueAtTime(0.0001, time + 0.045);
+      osc.connect(gain);
+      gain.connect(bgmFilter);
+      osc.start(time);
+      osc.stop(time + 0.05);
+    } else {
+      ensureNoiseBuffer();
+      if (!bgmNoiseBuffer) return;
+      const src = audioCtx.createBufferSource();
+      src.buffer = bgmNoiseBuffer;
+      const filt = audioCtx.createBiquadFilter();
+      const gain = audioCtx.createGain();
+      if (kind === "snare") {
+        filt.type = "bandpass";
+        filt.frequency.value = 1500;
+        gain.gain.setValueAtTime(0.06, time);
+        gain.gain.exponentialRampToValueAtTime(0.0001, time + 0.085);
+      } else {
+        filt.type = "highpass";
+        filt.frequency.value = 5500;
+        gain.gain.setValueAtTime(0.028, time);
+        gain.gain.exponentialRampToValueAtTime(0.0001, time + 0.03);
+      }
+      src.connect(filt);
+      filt.connect(gain);
+      gain.connect(bgmFilter);
+      src.start(time);
+      src.stop(time + 0.1);
+    }
+  }
+
+  function bgmSchedulerTick() {
+    if (!audioCtx || audioCtx.state !== "running") return;
+    if (!soundEnabled || !bgmEnabled || document.hidden) return;
+    const track = BGM_TRACKS[currentBgmTrackName];
+    if (!track) return;
+
+    const lookaheadSec = 0.14;
+    if (bgmNextTime < audioCtx.currentTime - 0.1) {
+      bgmNextTime = audioCtx.currentTime + 0.03;
+    }
+
+    while (bgmNextTime < audioCtx.currentTime + lookaheadSec) {
+      for (const voice of track.voices) {
+        for (const ev of voice.events) {
+          if (ev[0] === bgmStep) {
+            const freq = noteToFreq(ev[1]);
+            const durSec = Math.max(0.05, ev[2] * track.stepSec * 0.92);
+            scheduleBgmNote(voice.inst, freq, bgmNextTime, durSec, voice.vol);
+          }
+        }
+      }
+      if (track.drums) {
+        const d = track.drums(bgmStep);
+        if (d) scheduleBgmDrum(d, bgmNextTime);
+      }
+      bgmNextTime += track.stepSec;
+      bgmStep = (bgmStep + 1) % track.length;
+    }
+  }
+
+  function updateMusicButtonUI() {
+    if (!btnMusic) return;
+    const active = soundEnabled && bgmEnabled;
+    btnMusic.textContent = active ? "🎵 Música: ON" : "🔇 Música: OFF";
+  }
+
+  function updateBgmState() {
+    updateMusicButtonUI();
+    updateBgmGainTarget();
+    const shouldPlay =
+      !!currentBgmTrackName &&
+      soundEnabled &&
+      bgmEnabled &&
+      !document.hidden &&
+      audioCtx &&
+      audioCtx.state === "running";
+
+    if (shouldPlay && !bgmTimerId) {
+      bgmNextTime = audioCtx.currentTime + 0.04;
+      bgmTimerId = setInterval(bgmSchedulerTick, 30);
+    } else if (!shouldPlay && bgmTimerId) {
+      clearInterval(bgmTimerId);
+      bgmTimerId = null;
+    }
+  }
+
+  function setMusicTrack(trackName) {
+    if (currentBgmTrackName === trackName) {
+      updateBgmState();
+      return;
+    }
+    currentBgmTrackName = BGM_TRACKS[trackName] ? trackName : null;
+    bgmStep = 0;
+    if (audioCtx) {
+      bgmNextTime = audioCtx.currentTime + 0.05;
+    }
+    updateBgmState();
   }
 
   // =========================================================================
@@ -206,26 +788,58 @@
     }
   }
 
-  // Split slash-delimited lines and draw centered around x=320 (like SUB_0x4694)
-  function drawCenteredSlashText(slashText, startY = 150, colorHex = "#ffffff") {
-    const lines = String(slashText).split("/");
+  // Split slash-delimited lines and word-wrap to fit inside dialog/description boxes
+  function wrapSlashText(slashText, maxChars = 34) {
+    const rawLines = String(slashText || "").split("/");
+    const out = [];
+    for (const raw of rawLines) {
+      const trimmed = raw.trimEnd();
+      if (trimmed.length <= maxChars) {
+        out.push(trimmed);
+        continue;
+      }
+      const words = trimmed.split(/\s+/);
+      let cur = "";
+      for (const w of words) {
+        if (!cur) {
+          cur = w;
+        } else if ((cur + " " + w).length <= maxChars) {
+          cur += " " + w;
+        } else {
+          out.push(cur);
+          cur = w;
+        }
+      }
+      if (cur) out.push(cur);
+    }
+    return out.length ? out : [""];
+  }
+
+  function drawCenteredLines(lines, centerX, startY, lineHeight = 16, colorHex = "#000000") {
     let y = startY;
     for (const line of lines) {
-      const x = Math.round(320 - (line.length * 8) / 2);
+      const x = Math.round(centerX - (line.length * 8) / 2);
       drawPixelText(x, y, line, colorHex);
-      y += 16;
+      y += lineHeight;
     }
   }
 
-  // Status bar message in JMSPRG (row 24, centered inside black status box 21..336, y=363..387)
+  // Status bar message in JMSPRG (inside COMUN black box x=22..338, y=366..384)
   function drawStatusBar(msg) {
-    fillRectVGA(22, 363, 336, 387, 0);
     const clean = (msg || "").trim();
-    if (clean) {
-      const maxChars = 38;
-      const clipped = clean.length > maxChars ? clean.slice(0, maxChars) : clean;
-      const x = Math.round(179 - (clipped.length * 8) / 2);
-      drawPixelText(x, 368, clipped, "#ffffff");
+    const hasComunBar =
+      state.mode !== "INTRO" &&
+      state.mode !== "SPORTS" &&
+      state.mode !== "SPORTS_FICHA" &&
+      state.mode !== "FIN";
+    if (hasComunBar) {
+      fillRectVGA(22, 366, 338, 384, 0);
+      if (clean) {
+        const maxChars = 38;
+        const clipped = clean.length > maxChars ? clean.slice(0, maxChars) : clean;
+        const x = Math.round(180 - (clipped.length * 8) / 2);
+        drawPixelText(x, 368, clipped, "#ffffff");
+      }
     }
     if (statusTextEl) {
       statusTextEl.textContent = clean || "Desliza o toca sobre el escenario o inventario";
@@ -314,13 +928,24 @@
     });
   }
 
+  // Draw DESCRIP (330x146) and center dark text inside its white rectangular box (x+22..x+308, y+25..y+120)
+  function drawDescripBox(boxX, boxY, slashText) {
+    drawImagePrefix("DESCRIP", boxX, boxY);
+    const lines = wrapSlashText(slashText, 34);
+    const lineH = 16;
+    const innerTop = boxY + 25;
+    const innerH = 96;
+    const totalTextH = lines.length * lineH;
+    const startY = innerTop + Math.max(2, Math.floor((innerH - totalTextH) / 2));
+    drawCenteredLines(lines, boxX + 165, startY, lineH, "#000000");
+  }
+
   // Show description / message box (SUB_0x4c87)
   async function showMessageBox(slashText) {
     const prevMode = state.mode;
     state.mode = "MODAL";
     const saved = ctx.getImageData(155, 141, 330, 146);
-    drawImagePrefix("DESCRIP", 155, 141);
-    drawCenteredSlashText(slashText, 155, "#ffffff");
+    drawDescripBox(155, 141, slashText);
     await waitForClickOrTimeout(0);
     ctx.putImageData(saved, 155, 141);
     state.mode = prevMode;
@@ -331,19 +956,32 @@
     const prevMode = state.mode;
     state.mode = "MODAL";
     if (useDescripBox) {
-      const saved = ctx.getImageData(157, 143, 330, 146);
-      drawImagePrefix("DESCRIP", 157, 143);
-      drawCenteredSlashText(slashText, 154, "#ffffff");
+      const saved = ctx.getImageData(155, 141, 330, 146);
+      drawDescripBox(155, 141, slashText);
       await waitForClickOrTimeout(0);
-      ctx.putImageData(saved, 157, 143);
+      ctx.putImageData(saved, 155, 141);
     } else {
-      const saved = ctx.getImageData(155, 134, 334, 155);
-      drawImagePrefix("DIAL1_", 157, 136);
-      drawImagePrefix("DIAL2_", 157, 150);
-      drawImagePrefix("DIAL3_", 157, 182);
-      drawCenteredSlashText(slashText, 146, "#ffffff");
+      const boxX = 157;
+      const lines = wrapSlashText(slashText, 34);
+      const lineH = 16;
+      const innerH = Math.max(20, lines.length * lineH + 8);
+      const totalH = 14 + 10 + innerH + 10 + 14;
+      const topY = Math.max(16, Math.min(296 - totalH, Math.round(205 - totalH / 2)));
+
+      const saved = ctx.getImageData(155, topY - 2, 334, totalH + 4);
+      drawImagePrefix("DIAL1_", boxX, topY);
+      const dial2 = IMG_CACHE["DIAL2_"];
+      if (dial2) {
+        ctx.drawImage(dial2, 0, 0, 330, 10, boxX, topY + 14, 330, 10);
+        ctx.drawImage(dial2, 0, 10, 330, 14, boxX, topY + 24, 330, innerH);
+        ctx.drawImage(dial2, 0, 24, 330, 10, boxX, topY + 24 + innerH, 330, 10);
+      }
+      drawImagePrefix("DIAL3_", boxX, topY + 34 + innerH);
+      const startY = topY + 24 + Math.floor((innerH - lines.length * lineH) / 2);
+      drawCenteredLines(lines, boxX + 165, startY, lineH, "#000000");
+
       await waitForClickOrTimeout(0);
-      ctx.putImageData(saved, 155, 134);
+      ctx.putImageData(saved, 155, topY - 2);
     }
     state.mode = prevMode;
   }
@@ -353,6 +991,7 @@
   // =========================================================================
   async function runIntroSequence() {
     state.mode = "INTRO";
+    setMusicTrack("INTRO");
     skipRequested = false;
     if (btnSkip) {
       btnSkip.style.display = "inline-block";
@@ -518,6 +1157,7 @@
   // =========================================================================
   function startMainGame() {
     state.mode = "GAME";
+    setMusicTrack("GAME");
     drawImagePrefix("COMUN", 0, 0);
     drawButtonBevel(12, soundEnabled ? "on" : "off");
     renderRoom();
@@ -911,31 +1551,34 @@
         chosen = options[0];
         await showSpeechBubble(chosen.texto.slice(1), true);
       } else {
-        // Show player choice menu on top of room using DIAL1_ / DIAL2_
+        // Show player choice menu on top of room
         state.mode = "DIALOG";
-        const saved = ctx.getImageData(155, 130, 335, 165);
-        // Draw choice box
-        const numOpts = options.length;
-        const boxH = Math.max(70, numOpts * 24 + 28);
-        fillRectVGA(157, 136, 486, 136 + boxH, 0);
-        drawLineVGA(157, 136, 486, 136, 15);
-        drawLineVGA(157, 136 + boxH, 486, 136 + boxH, 15);
-        drawLineVGA(157, 136, 157, 136 + boxH, 15);
-        drawLineVGA(486, 136, 486, 136 + boxH, 15);
+        const preparedOpts = options.map((opt, i) => {
+          const wrapped = wrapSlashText(opt.texto.replace(/^\*/, ""), 35);
+          return wrapped.map((ln, p) => (p === 0 ? `${i + 1}. ` : "   ") + ln);
+        });
+        const totalLines = preparedOpts.reduce((acc, lines) => acc + lines.length, 0);
+        const boxH = Math.max(64, totalLines * 16 + Math.max(0, options.length - 1) * 5 + 22);
+        const topY = Math.max(16, Math.min(296 - boxH, 136));
+        const saved = ctx.getImageData(155, topY - 2, 335, boxH + 4);
+
+        fillRectVGA(157, topY, 486, topY + boxH, 0);
+        drawLineVGA(157, topY, 486, topY, 15);
+        drawLineVGA(157, topY + boxH, 486, topY + boxH, 15);
+        drawLineVGA(157, topY, 157, topY + boxH, 15);
+        drawLineVGA(486, topY, 486, topY + boxH, 15);
 
         const optBounds = [];
-        let oy = 146;
+        let oy = topY + 11;
         for (let i = 0; i < options.length; i++) {
-          const cleanTxt = options[i].texto.replace(/^\*/, "");
-          const parts = cleanTxt.split("/");
+          const lines = preparedOpts[i];
           const yStart = oy;
-          for (let p = 0; p < parts.length; p++) {
-            const prefix = p === 0 ? `${i + 1}. ` : "   ";
-            drawPixelText(165, oy, prefix + parts[p], "#ffff55");
-            oy += 15;
+          for (const ln of lines) {
+            drawPixelText(165, oy, ln, "#ffff55");
+            oy += 16;
           }
-          oy += 4;
-          optBounds.push({ y1: yStart - 2, y2: oy, opt: options[i] });
+          optBounds.push({ y1: yStart - 2, y2: oy + 2, opt: options[i] });
+          oy += 5;
         }
         drawStatusBar("Elige una frase (o pulsa Cancelar / Clic Derecho)");
         if (btnRecAction) {
@@ -948,7 +1591,7 @@
         });
         dialogueChoiceResolver = null;
         state.currentDialogBounds = null;
-        ctx.putImageData(saved, 155, 130);
+        ctx.putImageData(saved, 155, topY - 2);
 
         if (pickIdx === -1) {
           // Cancelled dialogue with right-click
@@ -1190,6 +1833,7 @@
 
   async function runSportsModule() {
     state.mode = "SPORTS";
+    setMusicTrack("SPORTS");
     if (sportsControlsEl) sportsControlsEl.style.display = "flex";
     if (btnSkip) btnSkip.style.display = "none";
 
@@ -1522,6 +2166,7 @@
   // =========================================================================
   async function runFinSequence() {
     state.mode = "FIN";
+    setMusicTrack("FIN");
     if (sportsControlsEl) sportsControlsEl.style.display = "none";
     fillRectVGA(0, 0, 639, 479, 0);
     drawImagePrefix("ROTUL1_", 126, 191);
@@ -1781,6 +2426,7 @@
           // FIN PRUEBAS -> Return to Gym in JMSPRG!
           if (sportsControlsEl) sportsControlsEl.style.display = "none";
           state.mode = "GAME";
+          setMusicTrack("GAME");
           drawImagePrefix("COMUN", 0, 0);
           drawButtonBevel(12, soundEnabled ? "on" : "off");
           renderRoom();
@@ -1850,6 +2496,7 @@
       soundEnabled = !soundEnabled;
       drawButtonBevel(12, soundEnabled ? "on" : "off");
       drawStatusBar(soundEnabled ? "SONIDO ACTIVADO" : "SONIDO DESACTIVADO");
+      updateBgmState();
       if (soundEnabled) playMML("O4 T160 L16 C E G", true);
       return;
     } else if (btn === 16) {
@@ -1986,6 +2633,40 @@
   if (btnRecAction) {
     btnRecAction.addEventListener("click", () => handleRecommendedAction());
   }
+
+  if (btnMusic) {
+    updateMusicButtonUI();
+    btnMusic.addEventListener("click", () => {
+      ensureAudio();
+      if (!soundEnabled) {
+        soundEnabled = true;
+        bgmEnabled = true;
+        if (state.mode === "GAME") drawButtonBevel(12, "on");
+      } else {
+        bgmEnabled = !bgmEnabled;
+      }
+      try {
+        localStorage.setItem("epdf_music_enabled", bgmEnabled ? "true" : "false");
+      } catch (e) {}
+      updateBgmState();
+      drawStatusBar(bgmEnabled ? "♪ Música de fondo activada" : "🔇 Música de fondo silenciada");
+    });
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      updateBgmState();
+      if (audioCtx && audioCtx.state === "running") {
+        audioCtx.suspend().catch(() => {});
+      }
+    } else {
+      if (audioCtx && audioCtx.state === "suspended") {
+        audioCtx.resume().then(() => updateBgmState()).catch(() => {});
+      } else {
+        updateBgmState();
+      }
+    }
+  });
 
   if (btnSkip) {
     btnSkip.addEventListener("click", () => {
